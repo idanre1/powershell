@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     Read-only DDA (Discrete Device Assignment) readiness analyzer for a Windows Server 2019
-    Hyper-V host, focused on passing an NVIDIA RTX 3090 into a single VM.
+    Hyper-V host, focused on passing an NVIDIA GPU into a single VM.
 
 .DESCRIPTION
     This script CHANGES NOTHING. It only inspects the host and reports:
@@ -13,7 +13,8 @@
           RMRR, ACS, PCIe endpoint type, MSI vs line-based interrupts, MMIO requirement,
           and the PCIe Location Path needed for Dismount/Add-VMAssignableDevice.
       * Devices already dismounted and available for assignment.
-      * A plain-English verdict + recommended MMIO value.
+      * WEDGED/half-dismounted state detection (stale PCIP proxy nodes, Code 43) + recovery hint.
+      * A plain-English verdict + recommended MMIO value, and a restart warning when one is needed.
 
     Run it in an ELEVATED PowerShell window on the HOST. A transcript is written next to the
     script so you can copy the whole report back easily.
@@ -25,9 +26,9 @@
     Path for the saved report transcript. Defaults to a timestamped file beside this script.
 
 .EXAMPLE
-    .\analyze_dda.ps1
+    .\01_dda_analyze.ps1
 .EXAMPLE
-    .\analyze_dda.ps1 -VMName ubuntu
+    .\01_dda_analyze.ps1 -VMName ubuntu
 #>
 
 [CmdletBinding()]
@@ -63,6 +64,7 @@ $script:vmName        = $null   # resolved target VM name
 $script:vmHighMmioMB  = $null   # VM's current High MMIO window (MB)
 $script:gpuMmioReqMB  = 0       # GPU's MEASURED MMIO requirement (MB) -- never assumed
 $script:gpuVramMB     = 0       # GPU's MEASURED on-board video memory (MB) -- never assumed
+$script:needsReboot   = $false  # set when a wedged/dismounted state needs a host restart to clear
 
 # Start transcript (best-effort)
 try { Start-Transcript -Path $OutFile -Force | Out-Null; $transcriptOn = $true }
@@ -244,15 +246,48 @@ if ($vm) {
 }
 
 # ---------------------------------------------------------------------------
-# 6. Devices already dismounted / available for assignment
+# 6. Dismount state / wedged-device check
 # ---------------------------------------------------------------------------
-Write-Section "6. Host devices already dismounted (available to assign)"
+Write-Section "6. Dismount state / wedged-device check"
 if ($hvOk) {
     $free = Get-VMHostAssignableDevice -ErrorAction SilentlyContinue
     if ($free) {
-        foreach ($d in $free) { Write-Info "available -> $($d.LocationPath)  [$($d.InstanceID)]" }
+        Write-Info "Devices currently dismounted (in the host assignable pool, ready to assign):"
+        foreach ($d in $free) { Write-Info "   available -> $($d.LocationPath)  [$($d.InstanceID)]" }
     } else {
-        Write-Info "None. (GPU still owned by host -- expected until you dismount it.)"
+        Write-Info "No devices in the host assignable pool (GPU still owned by host -- normal until dismount)."
+    }
+
+    # Detect leftovers from a previous failed dismount:
+    #   * stale 'PCIP\... - Dismounted' proxy nodes -> card is dismounted-but-wedged (mount back + reboot)
+    #   * an NVIDIA device at CM_PROB_FAILED_POST_START (Code 43) with NO stubs -> just needs a reset
+    $stalePcip = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'PCIP*' })
+    $codes43   = @(Get-PnpDevice -ErrorAction SilentlyContinue |
+                   Where-Object { $_.InstanceId -like 'PCI\VEN_10DE*' -and $_.ConfigManagerErrorCode -eq 'CM_PROB_FAILED_POST_START' })
+
+    if ($stalePcip.Count -gt 0 -or ($free -and @($free).Count -gt 0)) {
+        Write-Warn "DISMOUNTED/WEDGED state detected (leftover from a previous failed dismount):"
+        foreach ($s in $stalePcip) { Write-Info "   stale proxy -> $($s.FriendlyName)  [$($s.InstanceId)]" }
+        Write-Warn "This is NOT a hardware fault -- pcip.sys didn't finish attaching, leaving the card in limbo."
+        Write-Info "Quick recovery (return functions to host, then RESTART the host):"
+        Write-Info '     Get-VMHostAssignableDevice | ForEach-Object { Mount-VMHostAssignableDevice -LocationPath $_.LocationPath }'
+        Write-Info '     Restart-Computer -Force'
+        Write-Info "...or just run 02_dda_fix.ps1, which performs this mount-back recovery automatically."
+        Write-Info "If PCIP stubs remain after reboot: Device Manager -> View -> Show hidden devices ->"
+        Write-Info "under 'System devices' uninstall the '... - Dismounted' entries, then reboot again."
+        $script:needsReboot = $true
+        $script:verdict += "DISMOUNTED/WEDGED GPU -- run the mount-back recovery, then RESTART the host (see section 6)."
+    } elseif ($codes43.Count -gt 0) {
+        Write-Warn "GPU stuck at Code 43 (CM_PROB_FAILED_POST_START), but NO stale PCIP stubs:"
+        foreach ($c in $codes43) { Write-Info "   Code 43 -> $($c.FriendlyName)  [$($c.InstanceId)]" }
+        Write-Info "This just needs a device RESET (not a mount-back). A multi-function GPU won't start"
+        Write-Info "while its sibling functions are disabled -- enabling the whole board usually clears it:"
+        Write-Info '     Get-PnpDevice -PresentOnly | ? { $_.InstanceId -like "PCI\VEN_10DE*" } | % { Enable-PnpDevice -InstanceId $_.InstanceId -Confirm:$false }'
+        Write-Info "If it stays Code 43: Device Manager -> uninstall it (leave the driver) -> 'Scan for"
+        Write-Info "hardware changes'. 02_dda_fix.ps1 performs this reset automatically."
+        $script:verdict += "GPU Code 43 -> enable all board functions (or run 02_dda_fix.ps1) to reset it."
+    } else {
+        Write-OK "No stale PCIP proxy nodes and no Code 43 wedged NVIDIA devices."
     }
 }
 
@@ -464,12 +499,19 @@ if ($script:gpuMmioReqMB -gt 0) {
 
 if ($script:verdict.Count -eq 0) {
     Write-OK "No blocking issues detected. If a GPU LocationPath was printed above, you are ready"
-    Write-Info "to follow docs/02-rtx3090-passthrough-workflow.md to dismount + assign it."
+    Write-Info "to run 02_dda_fix.ps1 (or follow docs/02-gpu-passthrough-workflow.md) to assign it."
 } else {
     Write-Info "Items to review (top = most important):"
     $i = 1
     foreach ($v in $script:verdict) { Write-Host ("   {0}. {1}" -f $i, $v); $i++ }
 }
+
+if ($script:needsReboot) {
+    Write-Host ''
+    Write-Warn "RESTART REQUIRED: a wedged/half-dismounted state was detected. Run the quick mount-back"
+    Write-Warn "recovery (section 6) or 02_dda_fix.ps1, then RESTART the host before assigning the GPU."
+}
+
 Write-Host ''
 Write-Info "This script made NO changes. Report saved to: $OutFile"
 

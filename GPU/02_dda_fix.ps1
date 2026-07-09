@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
     Comprehensively configure a Hyper-V host + VM for DDA (Discrete Device Assignment) and hand an
-    NVIDIA GPU (all detected board functions optional) to a single VM.
+    NVIDIA GPU (the whole multi-function board by default) to a single VM.
 
-    UNLIKE analyze_dda.ps1, THIS SCRIPT MAKES CHANGES. It will edit VM settings and dismount the GPU
+    UNLIKE 01_dda_analyze.ps1, THIS SCRIPT MAKES CHANGES. It will edit VM settings and dismount the GPU
     from the host, then assign it to the VM.
 
 .DESCRIPTION
@@ -24,9 +24,13 @@
 .PARAMETER VMName
     (Required, positional) Name of the target VM. Example:  .\02_dda_fix.ps1 ubuntu
 
-.PARAMETER AllFunctions
-    Assign every function of the GPU board (GPU + HD-Audio + USB-C), not just the display function.
-    Default: display/GPU function only (recommended for a headless compute VM).
+.PARAMETER DisplayOnly
+    Assign ONLY the display/GPU function instead of the whole board. NOT recommended: a modern NVIDIA
+    GPU is a multi-function PCIe device (GPU + HD-Audio + USB-C + UCSI) and all functions share one
+    PCIe endpoint. Dismounting only one function leaves the siblings bound to the host, which is a
+    known cause of the pcip.sys proxy failing to attach and wedging the card (Code 43). By DEFAULT the
+    script dismounts + assigns EVERY function of the board together. Use -DisplayOnly only for a
+    genuinely single-function card or when you deliberately want to keep the sibling functions.
 
 .PARAMETER HighMmioMB
     Override the High MMIO window (MB). Default 0 = auto (measured requirement + 512 MB buffer).
@@ -52,7 +56,7 @@
     .\02_dda_fix.ps1 ubuntu
 
 .EXAMPLE
-    .\02_dda_fix.ps1 -VMName ubuntu -AllFunctions -Yes -StartVM
+    .\02_dda_fix.ps1 -VMName ubuntu -DisplayOnly -Yes -StartVM
 #>
 
 [CmdletBinding()]
@@ -60,7 +64,7 @@ param(
     [Parameter(Mandatory = $true, Position = 0)]
     [string]$VMName,
 
-    [switch]$AllFunctions,
+    [switch]$DisplayOnly,
     [int]$HighMmioMB = 0,
     [int]$LowMmioMB  = 3072,
     [string]$VendorFilter = 'VEN_10DE',
@@ -133,7 +137,7 @@ function Get-DeviceMmioMB($dev) {
 
 Write-Section "DDA FIX  --  THIS SCRIPT MAKES CHANGES"
 Write-Info "Target VM     : $VMName"
-Write-Info "Functions     : $(if ($AllFunctions) {'ALL board functions'} else {'GPU/display function only'})"
+Write-Info "Functions     : $(if ($DisplayOnly) {'display/GPU function ONLY (-DisplayOnly)'} else {'WHOLE board -- all functions (default)'})"
 Write-Info "Vendor filter : $VendorFilter"
 
 # ---------------------------------------------------------------------------
@@ -234,6 +238,44 @@ if (-not $script:needsReboot) {
     }
 }
 
+# Recovery from a previous FAILED dismount:
+#   * Stale "PCIP\... - Dismounted" proxy nodes, or devices sitting in the assignable pool, mean the
+#     card is dismounted-but-wedged -> mount back to the host + reboot to re-enumerate cleanly.
+#   * A GPU merely stuck at CM_PROB_FAILED_POST_START (Code 43) with NO stale stubs is NOT a
+#     dismounted state -- it's reset in place during the enable step (section 4), so it does not
+#     force a reboot here.
+if (-not $script:needsReboot) {
+    $stalePcip = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'PCIP*' })
+    $poolNow   = @(Get-VMHostAssignableDevice -ErrorAction SilentlyContinue)
+
+    if ($stalePcip.Count -gt 0 -or $poolNow.Count -gt 0) {
+        Write-Warn "Detected a dismounted/wedged state from a previous attempt:"
+        foreach ($s in $stalePcip) { Write-Info "  stale proxy : $($s.FriendlyName)  [$($s.InstanceId)]" }
+        foreach ($p in $poolNow)   { Write-Info "  in pool     : $($p.LocationPath)" }
+        Write-Info "Recovery: return the functions to the host, then REBOOT to re-enumerate cleanly."
+
+        if (Confirm-Action "Mount the dismounted device(s) back to the host now?") {
+            if ($poolNow.Count -eq 0) {
+                Write-Warn "Nothing in the assignable pool to mount back."
+                if ($stalePcip.Count -gt 0) {
+                    Write-Info "The stale PCIP stubs aren't in the pool -- remove them in Device Manager (View ->"
+                    Write-Info "Show hidden devices -> System devices -> uninstall the '... - Dismounted' entries),"
+                    Write-Info "then reboot. See docs/03-troubleshooting-pcip-dismount-error.md"
+                }
+            }
+            foreach ($p in $poolNow) {
+                try { Write-Do "Mounting back $($p.LocationPath)"; Mount-VMHostAssignableDevice -LocationPath $p.LocationPath -ErrorAction Stop }
+                catch { Write-Warn "Mount-back failed for $($p.LocationPath): $($_.Exception.Message)" }
+            }
+            Flag-Reboot "recovered a dismounted/wedged GPU (reboot to re-enumerate the card cleanly)"
+        } else {
+            Write-Warn "Skipped mount-back. A reboot is still required before a clean retry."
+            Flag-Reboot "a dismounted/wedged GPU state was detected"
+        }
+        Write-Info "After the reboot, re-run:  .\02_dda_fix.ps1 $VMName   (detaches the whole board by default)."
+    }
+}
+
 # If Hyper-V was just installed, we must stop here until the host reboots.
 if ($script:needsReboot) {
     Write-Section "RESTART REQUIRED"
@@ -311,7 +353,9 @@ if ($gpu) {
 $gpuLp = if ($gpu) { Get-LocPath $gpu } else { $null }
 $base  = if ($gpuLp) { $gpuLp -replace '#PCI\([0-9A-Fa-f]+\)$', '' } else { $null }
 
-if ($AllFunctions -and $base) {
+# By DEFAULT, target EVERY function of the board (they share one PCIe endpoint; dismounting only some
+# leaves siblings on the host and wedges the pcip proxy). -DisplayOnly narrows to just the GPU fn.
+if (-not $DisplayOnly -and $base) {
     $targets = @($nvDevs | Where-Object {
         $lp = Get-LocPath $_
         $lp -and (($lp -replace '#PCI\([0-9A-Fa-f]+\)$', '') -eq $base)
@@ -320,6 +364,19 @@ if ($AllFunctions -and $base) {
     $targets = @($gpu)
 } else {
     $targets = @()
+}
+
+# Warn when -DisplayOnly is used on a multi-function board (partial dismount can wedge pcip.sys).
+if ($DisplayOnly -and $base) {
+    $siblings = @($nvDevs | Where-Object {
+        $lp = Get-LocPath $_
+        $lp -and (($lp -replace '#PCI\([0-9A-Fa-f]+\)$', '') -eq $base) -and ($_.InstanceId -ne $gpu.InstanceId)
+    })
+    if ($siblings.Count -gt 0) {
+        Write-Warn "-DisplayOnly on a MULTI-FUNCTION board: leaving $($siblings.Count) sibling function(s) on the host."
+        foreach ($s in $siblings) { Write-Info "   left on host -> $($s.FriendlyName)  [$(Get-LocPath $s)]" }
+        Write-Info "This is a known cause of pcip.sys wedging the card. Prefer the default (whole board)."
+    }
 }
 
 if ($targets.Count -gt 0) {
@@ -335,10 +392,22 @@ $reEnabled = @()
 foreach ($t in $targets) {
     if ($t.ConfigManagerErrorCode -eq 'CM_PROB_DISABLED' -or $t.Status -eq 'Error') {
         try {
-            Write-Do "Temporarily enabling '$($t.FriendlyName)' to read its MMIO/BAR sizes..."
+            if ($t.ConfigManagerErrorCode -eq 'CM_PROB_FAILED_POST_START') {
+                # Code 43 -- reset the function in place (disable -> enable) so it re-initializes.
+                Write-Do "Resetting '$($t.FriendlyName)' (Code 43): disable -> enable..."
+                Disable-PnpDevice -InstanceId $t.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
+            } else {
+                Write-Do "Temporarily enabling '$($t.FriendlyName)' to read its MMIO/BAR sizes..."
+            }
             Enable-PnpDevice -InstanceId $t.InstanceId -Confirm:$false -ErrorAction Stop
             $reEnabled += $t.InstanceId
-        } catch { Write-Warn "Could not enable '$($t.FriendlyName)': $($_.Exception.Message)" }
+            $after = Get-PnpDevice -InstanceId $t.InstanceId -ErrorAction SilentlyContinue
+            if ($after -and $after.ConfigManagerErrorCode -eq 'CM_PROB_FAILED_POST_START') {
+                Write-Warn "'$($t.FriendlyName)' is STILL Code 43 after reset."
+                Write-Info "If dismount fails, uninstall it in Device Manager (leave the driver) + 'Scan for"
+                Write-Info "hardware changes', or reboot, then re-run. See docs/03-troubleshooting-pcip-dismount-error.md"
+            }
+        } catch { Write-Warn "Could not enable/reset '$($t.FriendlyName)': $($_.Exception.Message)" }
     }
 }
 
