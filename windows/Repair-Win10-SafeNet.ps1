@@ -118,13 +118,16 @@ function Add-LogTail([string]$Path, [int]$Lines = 15) {
 }
 
 function Clear-AutoLogon {
-    Set-ItemProperty $Winlogon -Name AutoAdminLogon -Value "0"
+    # Password first: if anything below fails, at least it is gone
     Remove-ItemProperty $Winlogon -Name DefaultPassword, AutoLogonCount -ErrorAction SilentlyContinue
+    Set-ItemProperty $Winlogon -Name AutoAdminLogon -Value "0"
 }
 
 # Rolls back Phase 1's queueing so a failure can't leave the PC booting into Safe Mode with nothing to run
 function Undo-SafeModeQueue([bool]$ClearAutoLogon) {
-    & "$env:windir\System32\bcdedit.exe" /deletevalue '{current}' safeboot 2>&1 | Out-Null
+    $ErrorActionPreference = "Continue"  # one failed step must not skip the rest
+    # No 2>&1: in Windows PowerShell 5.1 that turns bcdedit's "element not found" into a terminating error
+    & "$env:windir\System32\bcdedit.exe" /deletevalue '{current}' safeboot | Out-Null
     Remove-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" -Name "*RepairWin10SafeNet" -ErrorAction SilentlyContinue
     if ($ClearAutoLogon) { Clear-AutoLogon }
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
@@ -133,7 +136,9 @@ function Undo-SafeModeQueue([bool]$ClearAutoLogon) {
 
 function Test-Publisher([string]$Path, [string]$Publisher) {
     $sig = Get-AuthenticodeSignature -FilePath $Path
-    return ($sig.Status -eq "Valid" -and $sig.SignerCertificate.Subject -match "O=$Publisher")
+    # One RDN per line, so the whole O= value must equal $Publisher (no "O=Microsoft Corporation, Evil LLC" tricks)
+    $rdns = @($sig.SignerCertificate.SubjectName.Format($true) -split '\r?\n')
+    return ($sig.Status -eq "Valid" -and ($rdns -contains "O=$Publisher" -or $rdns -contains "O=`"$Publisher`""))
 }
 
 function Ensure-Dir([string]$Path) {
@@ -285,11 +290,28 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
 
 Ensure-Dir $LogDir
 $LogDir = (Resolve-Path $LogDir).ProviderPath
-# Later phases run the script copy and tools from here as admin/SYSTEM: only SYSTEM + Administrators may write, Users may read
-& icacls.exe $LogDir /setowner "*S-1-5-32-544" /T /C /Q | Out-Null
-& icacls.exe $LogDir /reset /T /C /Q | Out-Null
-& icacls.exe $LogDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /Q | Out-Null
-if ($LASTEXITCODE -ne 0) { Write-Host "ERROR: Could not lock down $LogDir (icacls exit $LASTEXITCODE)."; exit 1 }
+# The lockdown below rewrites owner/ACLs of everything under LogDir
+if ($LogDir -eq [IO.Path]::GetPathRoot($LogDir)) { Write-Host "ERROR: -LogDir can't be a drive root ($LogDir). Use a folder."; exit 1 }
+$LogDir = $LogDir.TrimEnd('\')  # a trailing \ would escape the closing quote of native-command arguments
+# Later phases run the script copy and tools from here as admin/SYSTEM: only SYSTEM + Administrators may write, Users may read.
+# Done once, in Phase 1: re-running it later would briefly reopen the tree, and a failure in Safe Mode must not stop the cleanup.
+if (-not $FinalPhase -and -not $SafeModePhase) {
+    # icacls follows junctions/symlinks: a planted one would redirect the ownership/ACL rewrite to e.g. C:\Windows
+    $todo = [Collections.Generic.Stack[IO.FileSystemInfo]]::new()
+    $todo.Push([IO.DirectoryInfo]::new($LogDir))
+    while ($todo.Count -gt 0) {
+        $item = $todo.Pop()
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { Write-Host "ERROR: $($item.FullName) is a junction or symlink. Remove it or use another -LogDir."; exit 1 }
+        if ($item -is [IO.DirectoryInfo]) { foreach ($child in $item.GetFileSystemInfos()) { $todo.Push($child) } }
+    }
+    foreach ($icaclsArgs in @(
+            @('/setowner', '*S-1-5-32-544', '/T', '/Q'),
+            @('/reset', '/T', '/Q'),
+            @('/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX', '/Q'))) {
+        & "$env:windir\System32\icacls.exe" $LogDir @icaclsArgs | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Host "ERROR: Could not lock down $LogDir (icacls $($icaclsArgs[0]) exit $LASTEXITCODE)."; exit 1 }
+    }
+}
 
 $SummaryPath = Join-Path $LogDir "SUMMARY.txt"
 $stamp = (Get-Date).ToString("yyyyMMdd-HHmmss")
@@ -300,6 +322,7 @@ Start-Transcript -Path $transcript -Append -Force -IncludeInvocationHeader | Out
 $bootMode = $null
 $queued = $false
 $autoLogonSet = $false
+$rebootAtEnd = $false
 $tools     = Join-Path $LogDir "Tools"
 $msert     = Join-Path $tools "msert.exe"
 $autorunsc = Join-Path $tools "Autoruns\autorunsc64.exe"
@@ -336,13 +359,18 @@ try {
     # RunOnce fires at the next admin logon in any boot mode; in normal boot it means Safe Mode was skipped
     if ($SafeModePhase -and $bootMode -eq 0) {
         Write-Log "Started for Safe Mode but this is a normal boot; Safe Mode scans skipped. Phase 3 (DISM + SFC) still runs from its task." "WARN"
-        & "$env:windir\System32\bcdedit.exe" /deletevalue '{current}' safeboot 2>&1 | Out-Null
+        & "$env:windir\System32\bcdedit.exe" /deletevalue '{current}' safeboot | Out-Null
         Clear-AutoLogon
         return
     }
 
     # -------------------- Phase 1: normal boot (online) --------------------
     if ($bootMode -eq 0) {
+        # Copy now: the original may sit on OneDrive/USB/share and could change while the scans run for hours.
+        # Later phases run this copy (also keeps the RunOnce command under its 260-char cap).
+        $localScript = Join-Path $LogDir (Split-Path $PSCommandPath -Leaf)
+        if ($localScript -ne $PSCommandPath) { Copy-Item -Path $PSCommandPath -Destination $localScript -Force }
+
         # Ask up front so everything after this is unattended
         $domain, $user = $env:USERDOMAIN, $env:USERNAME   # local account: COMPUTERNAME\user; domain account: DOMAIN\user
         $localUser = Get-LocalUser -Name $env:USERNAME -ErrorAction SilentlyContinue
@@ -354,10 +382,16 @@ try {
         }
         $isLocal = $domain -eq $env:COMPUTERNAME
         if ($isLocal) {
-            Add-Type -AssemblyName System.DirectoryServices.AccountManagement
-            $machine = [System.DirectoryServices.AccountManagement.PrincipalContext]::new("Machine")
+            try {
+                Add-Type -AssemblyName System.DirectoryServices.AccountManagement
+                $machine = [System.DirectoryServices.AccountManagement.PrincipalContext]::new("Machine")
+            } catch {
+                Write-Log "Can't open the local account database ($($_.Exception.Message)); the password will be used unchecked." "WARN"
+                $isLocal = $false
+            }
         }
         $autoPass = New-Object Security.SecureString
+        $ok = $true
         if (-not $user) { Write-Log "No account name: no autologon, log in yourself in Safe Mode." "WARN" }
         for ($try = 1; $user -and $try -le 3; $try++) {
             $autoPass = Read-Host "Password for $domain\$user (leave empty to log in yourself in Safe Mode)" -AsSecureString
@@ -371,6 +405,20 @@ try {
             Write-Log "Wrong password for $domain\$user (try $try of 3)." "WARN"
             $autoPass = New-Object Security.SecureString
         }
+        if (-not $ok) { throw "3 wrong passwords for $domain\$user. Nothing was changed; run the script again." }
+
+        # Build and check the restart commands now, before hours of scans: Windows ignores RunOnce commands over 260 chars.
+        # Full path: a powershell.exe planted earlier in PATH would otherwise run as SYSTEM.
+        $psExe = Join-Path $env:windir "System32\WindowsPowerShell\v1.0\powershell.exe"
+        $passArgs = foreach ($kv in $PSBoundParameters.GetEnumerator()) {
+            if ($kv.Key -in 'LogDir', 'FinalPhase', 'SafeModePhase') { continue }
+            if ($kv.Value -is [switch]) { if ($kv.Value) { "-$($kv.Key)" } }
+            else { "-$($kv.Key) `"$($kv.Value -replace '\\$', '\\')`"" }  # trailing \ would escape the closing quote
+        }
+        $scriptArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$localScript`" -LogDir `"$LogDir`" $($passArgs -join ' ')"
+        # '*' prefix (below) = run even in Safe Mode
+        $runOnceCmd = "`"$psExe`" $scriptArgs -SafeModePhase"
+        if ($runOnceCmd.Length -gt 260) { throw "RunOnce command is $($runOnceCmd.Length) chars (max 260). Use a shorter -LogDir. Nothing was changed." }
 
         if (-not $SkipDISM) { Invoke-Dism } else { Write-Log "Skipping DISM." "WARN" }
 
@@ -404,33 +452,32 @@ try {
         if (-not $SkipEmsisoft) {
             try {
                 $eekSetup = Join-Path $tools "EmsisoftEmergencyKit.exe"
-                Save-SignedFile "https://dl.emsisoft.com/EmsisoftEmergencyKit.exe" $eekSetup "Emsisoft"
+                Save-SignedFile "https://dl.emsisoft.com/EmsisoftEmergencyKit.exe" $eekSetup "Emsisoft Limited"
+                # Extract into an empty folder so a leftover a2cmd.exe can't be picked up
+                if (Test-Path $eekDir) { Remove-Item $eekDir -Recurse -Force }
                 # Silent self-extract; /D= must be last and unquoted. Capped so a non-silent extractor can't block the run.
                 $p = Start-Process -FilePath $eekSetup -ArgumentList "/S /D=$eekDir" -PassThru
+                $null = $p.Handle  # without a cached handle ExitCode stays empty
                 if (-not $p.WaitForExit(600000)) { $p.Kill(); throw "Extraction did not finish in 10 minutes." }
+                if ($p.ExitCode -ne 0) { throw "Extraction failed (exit $($p.ExitCode))." }
                 $a2cmd = Find-A2cmd $eekDir
                 if (-not $a2cmd) { throw "a2cmd.exe not found after extracting to $eekDir." }
+                if (-not (Test-Publisher $a2cmd "Emsisoft Limited")) { throw "$a2cmd is not validly signed by Emsisoft Limited." }
                 Invoke-Stage "Emsisoft signature update" $a2cmd "/u" "emsisoft_update" | Out-Null
-            } catch { Write-Log "Emsisoft setup failed: $($_.Exception.Message)" "WARN" }
+            } catch {
+                Write-Log "Emsisoft setup failed: $($_.Exception.Message)" "WARN"
+                # A half-extracted or un-updated kit must not run in Safe Mode
+                Remove-Item $eekDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
 
         Write-Log "=== Stage: queue Safe Mode + auto-start ==="
-        # Run later phases from a local copy: the original may sit on OneDrive/USB/share, and RunOnce caps at 260 chars
-        $localScript = Join-Path $LogDir (Split-Path $PSCommandPath -Leaf)
-        if ($localScript -ne $PSCommandPath) { Copy-Item -Path $PSCommandPath -Destination $localScript -Force }
-
-        $passArgs = foreach ($kv in $PSBoundParameters.GetEnumerator()) {
-            if ($kv.Key -in 'LogDir', 'FinalPhase', 'SafeModePhase') { continue }
-            if ($kv.Value -is [switch]) { if ($kv.Value) { "-$($kv.Key)" } }
-            else { "-$($kv.Key) `"$($kv.Value -replace '\\$', '\\')`"" }  # trailing \ would escape the closing quote
-        }
-        $scriptArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$localScript`" -LogDir `"$($LogDir -replace '\\$', '\\')`" $($passArgs -join ' ')"
 
         # Phase 3: Task Scheduler doesn't run in Safe Mode, so this first fires on the next normal boot
         $trigger = New-ScheduledTaskTrigger -AtStartup
         $trigger.Delay = "PT2M"  # let the network come up for DISM
         Register-ScheduledTask -TaskName $TaskName -Force -User "NT AUTHORITY\SYSTEM" -RunLevel Highest `
-            -Action (New-ScheduledTaskAction -Execute "powershell.exe" -Argument "$scriptArgs -FinalPhase") `
+            -Action (New-ScheduledTaskAction -Execute $psExe -Argument "$scriptArgs -FinalPhase") `
             -Trigger $trigger `
             -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 12)) | Out-Null
         Write-Log "Scheduled Phase 3 task: $TaskName"
@@ -438,8 +485,7 @@ try {
 
         & "$env:windir\System32\bcdedit.exe" /set '{current}' safeboot minimal
         if ($LASTEXITCODE -ne 0) { throw "bcdedit failed to enable Safe Mode boot (exit $LASTEXITCODE)." }
-        # '*' prefix = run even in Safe Mode; written only after bcdedit succeeded
-        $runOnceCmd = "powershell.exe $scriptArgs -SafeModePhase"
+        # Written only after bcdedit succeeded
         Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" -Name "*RepairWin10SafeNet" -Value $runOnceCmd
         Write-Log "RunOnce: $runOnceCmd"
 
@@ -475,13 +521,20 @@ try {
     }
 
     # -------------------- Phase 2: Safe Mode (offline) --------------------
+    # Only the RunOnce entry starts Phase 2; a manual run in Safe Mode must not change boot settings or reboot
+    if (-not $SafeModePhase) {
+        Write-Log "In Safe Mode, this script only runs from its own RunOnce entry. Start it from a normal boot." "ERROR"
+        return
+    }
     Write-Log "Safe Mode confirmed (OptionValue=$bootMode). Don't close this window; the PC reboots when done."
 
     # Leave Safe Mode boot and autologon first, so a crash or power-off can't trap the PC or leave the password behind
     & "$env:windir\System32\bcdedit.exe" /deletevalue '{current}' safeboot | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        Write-Log "bcdedit failed to disable Safe Mode boot (exit $LASTEXITCODE). Run as admin: bcdedit /deletevalue {current} safeboot" "ERROR"
+        # No auto-reboot: it would only land back in Safe Mode with nothing left to run
+        Write-Log "bcdedit failed to disable Safe Mode boot (exit $LASTEXITCODE). Scans still run, but the PC won't reboot. Run as admin: bcdedit /deletevalue {current} safeboot, then restart." "ERROR"
     } else {
+        $rebootAtEnd = $true
         Write-Log "Safe Mode boot disabled; next reboot is normal Windows."
     }
     Clear-AutoLogon
@@ -490,13 +543,17 @@ try {
     if ($SkipSafetyScanner) {
         Write-Log "Skipping Safety Scanner." "WARN"
     } elseif ((Test-Path $msert) -and (Test-Publisher $msert "Microsoft Corporation")) {
-        Invoke-Stage "Safety Scanner full scan + clean" $msert "/F:Y /Q" "safetyscanner" | Out-Null
+        # Remove the previous run's log so the summary can't show an old verdict
         $msertLog = Join-Path $env:windir "debug\msert.log"
+        Remove-Item $msertLog -Force -ErrorAction SilentlyContinue
+        Invoke-Stage "Safety Scanner full scan + clean" $msert "/F:Y /Q" "safetyscanner" | Out-Null
         if (Test-Path $msertLog) {
             $msertCopy = Join-Path $LogDir "msert_$stamp.log"
             Copy-Item $msertLog $msertCopy -Force
             Write-Log "Safety Scanner log: $msertCopy (last lines below)" "RESULT"
             Add-LogTail $msertCopy
+        } else {
+            Write-Log "Safety Scanner wrote no log; it may not have run." "WARN"
         }
     } else {
         Write-Log "Safety Scanner missing or its signature is not valid; skipping." "WARN"
@@ -505,7 +562,7 @@ try {
     $a2cmd = if ($SkipEmsisoft) { $null } else { Find-A2cmd $eekDir }
     if ($SkipEmsisoft) {
         Write-Log "Skipping Emsisoft." "WARN"
-    } elseif ($a2cmd -and (Test-Publisher $a2cmd "Emsisoft")) {
+    } elseif ($a2cmd -and (Test-Publisher $a2cmd "Emsisoft Limited")) {
         # Unquoted: "C:\" would turn \" into an escaped quote
         $drives = ([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady } | ForEach-Object { $_.Name }) -join ','
         $quarantine = Join-Path $LogDir "EEK-Quarantine"
@@ -522,9 +579,15 @@ try {
     if ((Test-Path $autorunsc) -and (Test-Publisher $autorunsc "Microsoft Corporation")) {
         # All entries, all users, signatures + hashes; Microsoft-signed entries hidden to keep the review short
         $csv = Join-Path $LogDir "autoruns_$stamp.csv"
-        Start-Process -FilePath $autorunsc -ArgumentList "-accepteula -nobanner -a * -c -h -s -m *" `
-            -NoNewWindow -Wait -RedirectStandardOutput $csv
-        Write-Log "Autoruns report for your review: $csv" "RESULT"
+        $p = Start-Process -FilePath $autorunsc -ArgumentList "-accepteula -nobanner -a * -c -h -s -m *" `
+            -NoNewWindow -PassThru -RedirectStandardOutput $csv
+        $null = $p.Handle  # without a cached handle ExitCode stays empty
+        $p.WaitForExit()
+        if ($p.ExitCode -eq 0 -and (Get-Item $csv).Length -gt 0) {
+            Write-Log "Autoruns report for your review: $csv" "RESULT"
+        } else {
+            Write-Log "Autoruns failed (exit $($p.ExitCode)); $csv may be empty or partial." "WARN"
+        }
     } else {
         Write-Log "Autoruns missing or its signature is not valid; skipping." "WARN"
     }
@@ -538,6 +601,6 @@ catch {
     exit 99
 }
 finally {
-    Stop-Transcript | Out-Null
-    if (-not $FinalPhase -and $bootMode -ge 1) { Restart-Computer -Force }
+    try { Stop-Transcript | Out-Null } catch { }  # must not block the reboot out of Safe Mode
+    if ($rebootAtEnd) { Restart-Computer -Force }
 }
